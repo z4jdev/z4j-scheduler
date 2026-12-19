@@ -20,6 +20,7 @@ a clear "not yet implemented" message instead of a missing-command error.
 from __future__ import annotations
 
 import asyncio
+import re
 import sys
 import tempfile
 from typing import TYPE_CHECKING, Any
@@ -34,6 +35,157 @@ if TYPE_CHECKING:  # pragma: no cover
     from z4j_scheduler.exporters._client import ExportedSchedule
     from z4j_scheduler.importers._core import ImportedSchedule
 
+# ---------------------------------------------------------------------------
+# Secrets on the command line
+#
+# A value given on argv is visible to other local users through the process
+# list and is kept in shell history. Every secret-bearing option therefore
+# also reads from an environment variable and from a file option; a value
+# that does come from argv still works and prints a one-line warning.
+# ---------------------------------------------------------------------------
+
+_API_TOKEN_ENV = "Z4J_SCHEDULER_BRAIN_API_TOKEN"  # noqa: S105  a variable name, not a secret
+_PASSWORD_KEYS = frozenset({"password", "passwd", "pass", "pwd", "sslpassword", "ssl_password"})
+
+
+def _came_from_argv(ctx: typer.Context, param: typer.CallbackParam) -> bool:
+    if param.name is None:
+        return False
+    source = ctx.get_parameter_source(param.name)
+    # Compared by name: recent Typer releases carry their own copy of Click,
+    # whose ParameterSource is a different enum from an installed Click's.
+    return getattr(source, "name", None) == "COMMANDLINE"
+
+
+def _argv_secret_warning(param: typer.CallbackParam) -> None:
+    flag = param.opts[0] if param.opts else str(param.name)
+    envvar = param.envvar if isinstance(param.envvar, str) else None
+    instead = f"{envvar} or {flag}-file" if envvar else f"{flag}-file"
+    typer.echo(
+        f"warning: {flag} on the command line is visible to other local users "
+        f"and kept in shell history; use {instead} instead",
+        err=True,
+    )
+
+
+def _warn_secret_on_argv(
+    ctx: typer.Context, param: typer.CallbackParam, value: str | None
+) -> str | None:
+    """Option callback: warn when a secret value was typed on the command line."""
+    if value and _came_from_argv(ctx, param):
+        _argv_secret_warning(param)
+    return value
+
+
+def _url_has_password(value: str) -> bool:
+    """True when a URL or libpq DSN carries a password.
+
+    Looks at the URL's userinfo, its decoded query keys, and the keywords of
+    a ``key=value`` DSN, so a path that merely contains the word does not
+    count and a percent-encoded key does.
+    """
+    from urllib.parse import parse_qsl, unquote, urlsplit
+
+    keys: set[str] = set()
+    try:
+        parts = urlsplit(value)
+        if parts.password:
+            return True
+        keys.update(
+            k.strip().lower() for k, v in parse_qsl(parts.query, keep_blank_values=True) if v
+        )
+    except ValueError:
+        pass
+    if "://" in value:
+        return bool(keys & _PASSWORD_KEYS)
+    # A libpq keyword DSN. libpq allows spaces around the "=" of a keyword;
+    # an empty value carries no password.
+    for token in re.sub(r"\s*=\s*", "=", value).split():
+        key, sep, val = token.partition("=")
+        if sep and val.strip("'\""):
+            keys.add(unquote(key).strip().lower())
+    return bool(keys & _PASSWORD_KEYS)
+
+
+def _warn_url_password_on_argv(
+    ctx: typer.Context, param: typer.CallbackParam, value: str | None
+) -> str | None:
+    """Option callback: warn when a URL or DSN typed on the command line holds a password."""
+    if value and _came_from_argv(ctx, param) and _url_has_password(value):
+        _argv_secret_warning(param)
+    return value
+
+
+def _secret(value: str | None, path: str | None, flag: str) -> str | None:
+    """The secret from ``path`` when that file option is given, else ``value``.
+
+    The file's whole content is the value, surrounding whitespace removed.
+    Error messages name the file, never its content.
+    """
+    if path is None:
+        return value
+    from pathlib import Path
+
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        reason = getattr(exc, "strerror", None) or type(exc).__name__
+        raise typer.BadParameter(f"cannot read {path!r}: {reason}", param_hint=flag) from None
+    secret = text.strip()
+    if not secret:
+        raise typer.BadParameter(f"{path!r} is empty", param_hint=flag)
+    return secret
+
+
+def _token(value: str | None, path: str | None, flag: str) -> str | None:
+    """A bearer token from its option, environment variable or file.
+
+    A token goes into an HTTP header. A value the header cannot carry (a
+    line break or other control character, a space or tab at either end, a
+    character outside ASCII) makes the HTTP library raise an error that can
+    quote the whole header, token included. So exactly those values are
+    refused here, with a message that names only the option; a space or tab
+    inside the token is carried as before.
+    """
+    token = _secret(value, path, flag)
+    if token is not None and not _header_can_carry(token):
+        raise typer.BadParameter(
+            "the token holds a line break, a control character, a non-ASCII "
+            "character or a space at either end; it must be one line of ASCII text",
+            param_hint=flag.removesuffix("-file"),
+        )
+    return token
+
+
+def _header_can_carry(token: str) -> bool:
+    return (
+        token.isascii()
+        and token == token.strip(" \t")
+        and not any((ord(ch) < 32 and ch != "\t") or ord(ch) == 127 for ch in token)
+    )
+
+
+def _api_token_option() -> Any:
+    return typer.Option(
+        None,
+        "--api-token",
+        envvar=_API_TOKEN_ENV,
+        callback=_warn_secret_on_argv,
+        help=(
+            f"bearer token for brain (env {_API_TOKEN_ENV}, or --api-token-file); "
+            "on the command line it is visible to other local users"
+        ),
+    )
+
+
+def _api_token_file_option() -> Any:
+    return typer.Option(
+        None,
+        "--api-token-file",
+        help="read the bearer token for brain from this file (wins over --api-token)",
+    )
+
+
 app = typer.Typer(
     name="z4j-scheduler",
     help=(
@@ -42,6 +194,9 @@ app = typer.Typer(
     ),
     no_args_is_help=True,
     add_completion=False,
+    # A crash must not print a command's locals: they hold the API token,
+    # bearer token or DSN the command was given.
+    pretty_exceptions_show_locals=False,
 )
 
 
@@ -247,7 +402,17 @@ def info(
         None,
         "--token",
         envvar="Z4J_SCHEDULER_METRICS_AUTH_TOKEN",
-        help="bearer token, if the scheduler gates /info",
+        callback=_warn_secret_on_argv,
+        help=(
+            "bearer token, if the scheduler gates /info (env "
+            "Z4J_SCHEDULER_METRICS_AUTH_TOKEN, or --token-file); on the "
+            "command line it is visible to other local users"
+        ),
+    ),
+    token_file: str | None = typer.Option(
+        None,
+        "--token-file",
+        help="read the /info bearer token from this file (wins over --token)",
     ),
     json_out: bool = typer.Option(
         False,
@@ -268,6 +433,7 @@ def info(
 
     import httpx
 
+    token = _token(token, token_file, "--token-file")
     headers = {}
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -286,7 +452,9 @@ def info(
         )
         raise typer.Exit(code=1) from None
     except httpx.HTTPError as exc:
-        typer.echo(f"GET {url}/info failed: {exc}", err=True)
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        detail = f"HTTP {status}" if status else type(exc).__name__
+        typer.echo(f"GET {url}/info failed: {detail}", err=True)
         raise typer.Exit(code=1) from None
 
     data = response.json()
@@ -346,7 +514,17 @@ def doctor(  # noqa: PLR0912, PLR0915  flat CLI diagnostics dispatch
         None,
         "--leader-pg-dsn",
         envvar="Z4J_SCHEDULER_LEADER_PG_DSN",
-        help="Postgres DSN for HA leader gate (optional - skipped if unset)",
+        callback=_warn_url_password_on_argv,
+        help=(
+            "Postgres DSN for HA leader gate (optional - skipped if unset; env "
+            "Z4J_SCHEDULER_LEADER_PG_DSN, or --leader-pg-dsn-file when it "
+            "holds a password)"
+        ),
+    ),
+    leader_pg_dsn_file: str | None = typer.Option(
+        None,
+        "--leader-pg-dsn-file",
+        help="read the leader-gate Postgres DSN from this file (wins over --leader-pg-dsn)",
     ),
 ) -> None:
     """Diagnose common config + connectivity errors before ``serve``.
@@ -369,6 +547,7 @@ def doctor(  # noqa: PLR0912, PLR0915  flat CLI diagnostics dispatch
     surfaces the actual problem instead of a cryptic stack trace
     from `serve` failing to bind.
     """
+    leader_pg_dsn = _secret(leader_pg_dsn, leader_pg_dsn_file, "--leader-pg-dsn-file") or ""
     import socket
     import ssl
     from pathlib import Path
@@ -547,7 +726,8 @@ def doctor(  # noqa: PLR0912, PLR0915  flat CLI diagnostics dispatch
                 try:
                     conn = await asyncpg.connect(leader_pg_dsn, timeout=5)
                 except Exception as exc:
-                    return False, f"connect failed: {exc}"
+                    # The driver's text can quote parts of the DSN.
+                    return False, f"connect failed: {type(exc).__name__}"
                 try:
                     # Take + release a bench-only key. Doesn't conflict
                     # with the production scheduler's keys.
@@ -599,6 +779,7 @@ schedules_app = typer.Typer(
         "as the dashboard."
     ),
     no_args_is_help=True,
+    pretty_exceptions_show_locals=False,
 )
 app.add_typer(schedules_app, name="schedules")
 
@@ -648,11 +829,8 @@ def schedules_add(
         "http://localhost:7700",
         "--brain-url",
     ),
-    api_token: str | None = typer.Option(
-        None,
-        "--api-token",
-        envvar="Z4J_SCHEDULER_BRAIN_API_TOKEN",
-    ),
+    api_token: str | None = _api_token_option(),
+    api_token_file: str | None = _api_token_file_option(),
 ) -> None:
     """Create one schedule via brain's POST /schedules endpoint.
 
@@ -660,6 +838,7 @@ def schedules_add(
     created row's brain id on stdout so deploy scripts can capture
     it.
     """
+    api_token = _token(api_token, api_token_file, "--api-token-file")
     import json
 
     schedule_kinds = ("cron", "interval", "clocked", "solar")
@@ -702,11 +881,8 @@ def schedules_list(
         "http://localhost:7700",
         "--brain-url",
     ),
-    api_token: str | None = typer.Option(
-        None,
-        "--api-token",
-        envvar="Z4J_SCHEDULER_BRAIN_API_TOKEN",
-    ),
+    api_token: str | None = _api_token_option(),
+    api_token_file: str | None = _api_token_file_option(),
     json_output: bool = typer.Option(
         False,
         "--json/--no-json",
@@ -714,6 +890,7 @@ def schedules_list(
     ),
 ) -> None:
     """List every schedule in the project. Defaults to a tabular view."""
+    api_token = _token(api_token, api_token_file, "--api-token-file")
     rows = _brain_get(
         brain_url=brain_url,
         api_token=api_token,
@@ -750,13 +927,11 @@ def schedules_trigger(
         "http://localhost:7700",
         "--brain-url",
     ),
-    api_token: str | None = typer.Option(
-        None,
-        "--api-token",
-        envvar="Z4J_SCHEDULER_BRAIN_API_TOKEN",
-    ),
+    api_token: str | None = _api_token_option(),
+    api_token_file: str | None = _api_token_file_option(),
 ) -> None:
     """Fire a schedule once, out-of-band. Same as the dashboard 'Trigger now' button."""
+    api_token = _token(api_token, api_token_file, "--api-token-file")
     schedule_id = _resolve_schedule_id_by_name(
         brain_url=brain_url,
         api_token=api_token,
@@ -783,13 +958,11 @@ def schedules_disable(
         "http://localhost:7700",
         "--brain-url",
     ),
-    api_token: str | None = typer.Option(
-        None,
-        "--api-token",
-        envvar="Z4J_SCHEDULER_BRAIN_API_TOKEN",
-    ),
+    api_token: str | None = _api_token_option(),
+    api_token_file: str | None = _api_token_file_option(),
 ) -> None:
     """Disable a schedule (operator pause, no delete)."""
+    api_token = _token(api_token, api_token_file, "--api-token-file")
     schedule_id = _resolve_schedule_id_by_name(
         brain_url=brain_url,
         api_token=api_token,
@@ -858,11 +1031,8 @@ def schedules_edit(  # noqa: PLR0912  flat CLI option dispatch
         "http://localhost:7700",
         "--brain-url",
     ),
-    api_token: str | None = typer.Option(
-        None,
-        "--api-token",
-        envvar="Z4J_SCHEDULER_BRAIN_API_TOKEN",
-    ),
+    api_token: str | None = _api_token_option(),
+    api_token_file: str | None = _api_token_file_option(),
 ) -> None:
     """Edit a schedule via brain's PATCH /schedules/{id}.
 
@@ -871,6 +1041,7 @@ def schedules_edit(  # noqa: PLR0912  flat CLI option dispatch
     targeted ops scripts that flip ONE field (rotate a queue, bump
     a catch-up policy) without re-stating the whole schedule.
     """
+    api_token = _token(api_token, api_token_file, "--api-token-file")
     import json
 
     schedule_id = _resolve_schedule_id_by_name(
@@ -949,11 +1120,8 @@ def schedules_history(
         "http://localhost:7700",
         "--brain-url",
     ),
-    api_token: str | None = typer.Option(
-        None,
-        "--api-token",
-        envvar="Z4J_SCHEDULER_BRAIN_API_TOKEN",
-    ),
+    api_token: str | None = _api_token_option(),
+    api_token_file: str | None = _api_token_file_option(),
 ) -> None:
     """Show the most recent fire history for a schedule.
 
@@ -961,6 +1129,7 @@ def schedules_history(
     operator use. Status / latency / error_message per row, newest
     first. ``--json`` is for piping into ``jq`` etc.
     """
+    api_token = _token(api_token, api_token_file, "--api-token-file")
     import json
 
     schedule_id = _resolve_schedule_id_by_name(
@@ -1010,13 +1179,11 @@ def schedules_enable(
         "http://localhost:7700",
         "--brain-url",
     ),
-    api_token: str | None = typer.Option(
-        None,
-        "--api-token",
-        envvar="Z4J_SCHEDULER_BRAIN_API_TOKEN",
-    ),
+    api_token: str | None = _api_token_option(),
+    api_token_file: str | None = _api_token_file_option(),
 ) -> None:
     """Re-enable a disabled schedule."""
+    api_token = _token(api_token, api_token_file, "--api-token-file")
     schedule_id = _resolve_schedule_id_by_name(
         brain_url=brain_url,
         api_token=api_token,
@@ -1206,12 +1373,8 @@ def import_(
         "--brain-url",
         help="brain REST URL (default http://localhost:7700)",
     ),
-    api_token: str | None = typer.Option(
-        None,
-        "--api-token",
-        help="bearer token for brain (env: Z4J_SCHEDULER_BRAIN_API_TOKEN)",
-        envvar="Z4J_SCHEDULER_BRAIN_API_TOKEN",
-    ),
+    api_token: str | None = _api_token_option(),
+    api_token_file: str | None = _api_token_file_option(),
     # ---- celery -----
     celery_app: str | None = typer.Option(
         None,
@@ -1231,18 +1394,50 @@ def import_(
     redis_url: str | None = typer.Option(
         None,
         "--redis-url",
-        help="(--from rq) redis URL for rq-scheduler",
+        envvar="Z4J_SCHEDULER_IMPORT_REDIS_URL",
+        callback=_warn_url_password_on_argv,
+        help=(
+            "(--from rq) redis URL for rq-scheduler (env "
+            "Z4J_SCHEDULER_IMPORT_REDIS_URL, or --redis-url-file when it holds a password)"
+        ),
+    ),
+    redis_url_file: str | None = typer.Option(
+        None,
+        "--redis-url-file",
+        help="(--from rq) read the redis URL from this file (wins over --redis-url)",
     ),
     # ---- apscheduler -----
     jobstore_url: str | None = typer.Option(
         None,
         "--jobstore-url",
-        help=("(--from apscheduler) SQLAlchemy URL for the APScheduler jobstore"),
+        envvar="Z4J_SCHEDULER_IMPORT_JOBSTORE_URL",
+        callback=_warn_url_password_on_argv,
+        help=(
+            "(--from apscheduler) SQLAlchemy URL for the APScheduler jobstore (env "
+            "Z4J_SCHEDULER_IMPORT_JOBSTORE_URL, or --jobstore-url-file when it "
+            "holds a password)"
+        ),
+    ),
+    jobstore_url_file: str | None = typer.Option(
+        None,
+        "--jobstore-url-file",
+        help=(
+            "(--from apscheduler) read the jobstore URL from this file (wins over --jobstore-url)"
+        ),
     ),
     jobstore_alias: str = typer.Option(
         "default",
         "--jobstore-alias",
         help="(--from apscheduler) alias of the jobstore (default 'default')",
+    ),
+    trust_pickled_jobstore: bool = typer.Option(
+        False,
+        "--trust-pickled-jobstore",
+        help=(
+            "(--from apscheduler) read the job store although APScheduler keeps each "
+            "job pickled, so reading it runs code stored in that table. Only for a "
+            "table that only you can write; refused without this flag."
+        ),
     ),
     # ---- cron -----
     crontab: str | None = typer.Option(
@@ -1317,6 +1512,10 @@ def import_(
     to brain's import endpoint. ``--from dramatiq`` prints migration
     guidance and exits 2: Dramatiq has no native scheduler to read.
     """
+    api_token = _token(api_token, api_token_file, "--api-token-file")
+    redis_url = _secret(redis_url, redis_url_file, "--redis-url-file")
+    jobstore_url = _secret(jobstore_url, jobstore_url_file, "--jobstore-url-file")
+    refused: list[tuple[str, str]] = []
     schedules = _do_import(
         source=source,
         project=project,
@@ -1334,7 +1533,10 @@ def import_(
         huey_app=huey_app,
         arq_settings=arq_settings,
         taskiq_broker=taskiq_broker,
+        refused=refused,
+        trust_pickled_jobstore=trust_pickled_jobstore,
     )
+    _print_refused(source, refused, imported=len(schedules))
 
     from z4j_scheduler.importers._core import (
         BrainImportClient,
@@ -1350,7 +1552,12 @@ def import_(
             brain_url=brain_url,
             api_token=api_token,
             project=project,
+            refused_names={job_id for job_id, _ in refused},
+            source_label=_SOURCE_LABELS.get(source.strip().lower()),
         )
+        # Refused jobs decide the exit status before the unavailable
+        # duration check, which exits 2 on its own.
+        _exit_if_refused(refused)
         if duration:
             _print_shadow_comparison(
                 schedules=schedules,
@@ -1376,10 +1583,12 @@ def import_(
             f"project {project!r} on {brain_url}",
             err=True,
         )
+        _exit_if_refused(refused)
         return
 
     if not schedules:
         typer.echo("no schedules found - nothing to push", err=True)
+        _exit_if_refused(refused)
         return
 
     client = BrainImportClient(brain_url=brain_url, api_token=api_token)
@@ -1405,6 +1614,26 @@ def import_(
         typer.echo("\nper-row errors:", err=True)
         for idx, msg in errors.items():
             typer.echo(f"  [{idx}] {msg}", err=True)
+        raise typer.Exit(code=1)
+    _exit_if_refused(refused)
+
+
+def _print_refused(source: str, refused: list[tuple[str, str]], *, imported: int) -> None:
+    """Name every source job that was not imported, then the count."""
+    if not refused:
+        return
+    for job_id, reason in refused:
+        typer.echo(f"refused {job_id!r}: {reason}", err=True)
+    typer.echo(
+        f"refused {len(refused)} of {len(refused) + imported} {source} job(s); "
+        "they were not imported",
+        err=True,
+    )
+
+
+def _exit_if_refused(refused: list[tuple[str, str]]) -> None:
+    """Exit 1 when any source job was refused, so nothing goes unnoticed."""
+    if refused:
         raise typer.Exit(code=1)
 
 
@@ -1437,12 +1666,8 @@ def export(
         "--brain-url",
         help="brain REST URL (default http://localhost:7700)",
     ),
-    api_token: str | None = typer.Option(
-        None,
-        "--api-token",
-        help="bearer token (env: Z4J_SCHEDULER_BRAIN_API_TOKEN)",
-        envvar="Z4J_SCHEDULER_BRAIN_API_TOKEN",
-    ),
+    api_token: str | None = _api_token_option(),
+    api_token_file: str | None = _api_token_file_option(),
     source_filter: str | None = typer.Option(
         None,
         "--source",
@@ -1471,6 +1696,7 @@ def export(
     the operator's deployment artefacts - you copy the printed
     output into your config and commit it.
     """
+    api_token = _token(api_token, api_token_file, "--api-token-file")
     from z4j_scheduler.exporters._client import (
         fetch_schedules,
     )
@@ -1523,12 +1749,49 @@ def export(
         )
 
 
+def _fetch_brain_schedules(httpx: Any, url: str, headers: dict[str, str]) -> list[dict[str, Any]]:
+    """Every schedule row the brain lists, following its pages.
+
+    The brain answers with ``{"items": [...], "next_cursor": ...}``; a brain
+    from before pagination answered with a bare list, which is read whole.
+    """
+    rows: list[dict[str, Any]] = []
+    cursor: str | None = None
+    seen: set[str] = set()
+    try:
+        while True:
+            params: dict[str, Any] = {"limit": 500}
+            if cursor:
+                params["cursor"] = cursor
+            response = httpx.get(url, headers=headers, params=params, timeout=30.0)
+            response.raise_for_status()
+            body = response.json()
+            if isinstance(body, list):
+                rows.extend(body)
+                return rows
+            rows.extend(body.get("items") or [])
+            cursor = body.get("next_cursor")
+            if not cursor or cursor in seen:
+                return rows
+            seen.add(cursor)
+    except httpx.HTTPError as exc:
+        typer.echo(f"verify: brain unreachable: {type(exc).__name__}", err=True)
+        raise typer.Exit(code=1) from None
+
+
+# Source labels for importers that refuse jobs one at a time, so verify can
+# find the brain's rows for that source even when every job was refused.
+_SOURCE_LABELS = {"rq": "imported_rq"}
+
+
 def _print_verify_diff(
     *,
     schedules: list[ImportedSchedule],
     brain_url: str,
     api_token: str | None,
     project: str,
+    refused_names: set[str] | frozenset[str] = frozenset(),
+    source_label: str | None = None,
 ) -> None:
     """Show per-schedule diff between the parsed source + brain.
 
@@ -1558,21 +1821,18 @@ def _print_verify_diff(
     headers = {}
     if api_token:
         headers["Authorization"] = f"Bearer {api_token}"
-    try:
-        response = httpx.get(
-            f"{brain_url.rstrip('/')}/api/v1/projects/{project}/schedules",
-            headers=headers,
-            timeout=30.0,
-        )
-        response.raise_for_status()
-    except httpx.HTTPError as exc:
-        typer.echo(f"verify: brain unreachable: {exc}", err=True)
-        raise typer.Exit(code=1) from exc
-    brain_rows = response.json()
+    brain_rows = _fetch_brain_schedules(
+        httpx,
+        f"{brain_url.rstrip('/')}/api/v1/projects/{project}/schedules",
+        headers,
+    )
 
     # Restrict to rows from the same source label - matches the
     # `replace_for_source` semantics the live import would use.
-    source_label = None if not schedules else schedules[0].source
+    # The source label comes from the rows, or from the caller when every
+    # job was refused and there are no rows to read it from.
+    if schedules:
+        source_label = schedules[0].source
     brain_for_source = [r for r in brain_rows if r.get("source") == source_label]
     brain_by_name = {r["name"]: r for r in brain_for_source}
 
@@ -1589,7 +1849,14 @@ def _print_verify_diff(
             will_update.append(sched.name)
 
     declared_names = {s.name for s in schedules}
-    will_delete = [r["name"] for r in brain_for_source if r["name"] not in declared_names]
+    # A refused job is neither declared nor deleted: the import leaves the
+    # brain's row for it as it is.
+    will_keep = [r["name"] for r in brain_for_source if r["name"] in refused_names]
+    will_delete = [
+        r["name"]
+        for r in brain_for_source
+        if r["name"] not in declared_names and r["name"] not in refused_names
+    ]
 
     typer.echo(
         f"[verify] source={source_label!r} project={project!r}",
@@ -1604,6 +1871,7 @@ def _print_verify_diff(
         ("INSERT", will_insert),
         ("UPDATE", will_update),
         ("DELETE", will_delete),
+        ("KEPT (refused, not imported)", will_keep),
     ):
         for name in names:
             typer.echo(f"  {label}: {name}")
@@ -1694,6 +1962,8 @@ def _do_import(  # noqa: PLR0911, PLR0912  one literal branch per --from value; 
     huey_app: str | None = None,
     arq_settings: str | None = None,
     taskiq_broker: str | None = None,
+    refused: list[tuple[str, str]] | None = None,
+    trust_pickled_jobstore: bool = False,
 ) -> list[ImportedSchedule]:
     """Dispatch to the right importer based on ``--from`` value.
 
@@ -1746,6 +2016,7 @@ def _do_import(  # noqa: PLR0911, PLR0912  one literal branch per --from value; 
             engine=engine or "rq",
             queue=queue,
             default_timezone=timezone,
+            refused=refused,
         )
     if src == "apscheduler":
         if not jobstore_url:
@@ -1753,15 +2024,25 @@ def _do_import(  # noqa: PLR0911, PLR0912  one literal branch per --from value; 
                 "--jobstore-url is required for --from apscheduler",
             )
         from z4j_scheduler.importers.apscheduler import (
+            PICKLED_JOBSTORE_REFUSAL,
             read_apscheduler,
         )
 
+        if not trust_pickled_jobstore:
+            typer.echo(f"refused: {PICKLED_JOBSTORE_REFUSAL}", err=True)
+            raise typer.Exit(code=1)
+        typer.echo(
+            "warning: --trust-pickled-jobstore: reading the job store runs code stored "
+            "in it and may change the table; use it only on a table that only you can write",
+            err=True,
+        )
         return read_apscheduler(
             jobstore_url=jobstore_url,
             project_slug=project,
             engine=engine or "apscheduler",
             default_queue=queue,
             jobstore_alias=jobstore_alias,
+            trust_pickled_jobstore=True,
         )
     if src == "cron":
         if not crontab:

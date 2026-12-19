@@ -20,6 +20,12 @@ Trigger mapping:
 The package pins APScheduler to ``>=3.10,<4``. APScheduler 4 uses a
 different scheduler and datastore API and is not supported by this
 importer.
+
+The SQLAlchemy job store keeps every job pickled, and loading the jobs
+unpickles them, which runs code stored in that table. The importer
+therefore refuses to read it unless the caller passes
+``trust_pickled_jobstore=True`` (the CLI's ``--trust-pickled-jobstore``),
+for an operator who alone can write that table.
 """
 
 from __future__ import annotations
@@ -31,6 +37,17 @@ from z4j_scheduler.importers._core import ImportedKind, ImportedSchedule
 
 logger = logging.getLogger("z4j.scheduler.importers.apscheduler")
 
+PICKLED_JOBSTORE_REFUSAL = (
+    "APScheduler's SQLAlchemy job store keeps each job pickled, and reading it "
+    "runs code stored in that table, so anyone who can write the table could run "
+    "code here. Recreate the schedules with `z4j-scheduler schedules add`, or pass "
+    "--trust-pickled-jobstore if only you can write that table."
+)
+
+
+class PickledJobStoreRefusedError(RuntimeError):
+    """Raised when the pickled job store is read without an explicit opt-in."""
+
 
 def read_apscheduler(
     *,
@@ -39,6 +56,7 @@ def read_apscheduler(
     engine: str = "apscheduler",
     default_queue: str | None = None,
     jobstore_alias: str = "default",
+    trust_pickled_jobstore: bool = False,
 ) -> list[ImportedSchedule]:
     """Import APScheduler jobs from a jobstore.
 
@@ -52,7 +70,12 @@ def read_apscheduler(
         jobstore_alias: Name of the jobstore inside the scheduler
             config; default is the literal ``"default"`` alias
             APScheduler uses out of the box.
+        trust_pickled_jobstore: Read the job store although loading it
+            unpickles every job. Without it nothing is read and
+            :class:`PickledJobStoreRefusedError` is raised.
     """
+    if not trust_pickled_jobstore:
+        raise PickledJobStoreRefusedError(PICKLED_JOBSTORE_REFUSAL)
     try:
         from apscheduler.jobstores.sqlalchemy import (
             SQLAlchemyJobStore,
@@ -66,16 +89,23 @@ def read_apscheduler(
             "apscheduler importer requires `pip install apscheduler sqlalchemy`",
         ) from exc
 
+    # The driver's error text can quote the URL, query values included, so a
+    # failure to open or read the store names only the exception type.
     scheduler = BackgroundScheduler()
-    scheduler.add_jobstore(
-        # This importer is a one-shot reader. Avoid retaining a connection
-        # pool after enumeration; APScheduler shuts the jobstore down below.
-        SQLAlchemyJobStore(
-            url=jobstore_url,
-            engine_options={"poolclass": NullPool},
-        ),
-        alias=jobstore_alias,
-    )
+    try:
+        scheduler.add_jobstore(
+            # This importer is a one-shot reader. Avoid retaining a connection
+            # pool after enumeration; APScheduler shuts the jobstore down below.
+            SQLAlchemyJobStore(
+                url=jobstore_url,
+                engine_options={"poolclass": NullPool},
+            ),
+            alias=jobstore_alias,
+        )
+    except Exception as exc:
+        raise RuntimeError(
+            f"could not open the APScheduler job store: {type(exc).__name__}"
+        ) from None
 
     schedules: list[ImportedSchedule] = []
     started = False
@@ -83,9 +113,15 @@ def read_apscheduler(
         # A stopped APScheduler exposes only jobs queued locally before start;
         # it has not started the persistent job store. ``paused=True`` loads
         # stored jobs while keeping the processing loop from executing them.
-        scheduler.start(paused=True)
-        started = True
-        for job in scheduler.get_jobs(jobstore=jobstore_alias):
+        try:
+            scheduler.start(paused=True)
+            started = True
+            jobs = scheduler.get_jobs(jobstore=jobstore_alias)
+        except Exception as exc:
+            raise RuntimeError(
+                f"could not read the APScheduler job store: {type(exc).__name__}"
+            ) from None
+        for job in jobs:
             try:
                 sched = _job_to_schedule(
                     job=job,

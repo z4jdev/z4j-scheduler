@@ -66,34 +66,29 @@ def test_the_password_is_absent_from_the_whole_chain() -> None:
             break
 
 
-def test_a_job_decoding_failure_is_not_reported_as_a_connection_failure(
+def test_a_read_failure_is_not_reported_as_a_connection_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Pulling the iteration inside the guard made the redaction reachable.
+    """Pulling the reads inside the guard made the redaction reachable.
 
-    It also put every job-decoding failure under a message blaming the
-    connection. rq raises ValueError from its own ``restore`` on an unknown job
-    status, and the operator was then told "could not connect to Redis" about a
-    broker they were plainly connected to, with ``from None`` suppressing the
-    real cause.
+    It also put every non-driver failure under a message blaming the
+    connection, and the operator was then told "could not connect to Redis"
+    about a broker they were plainly connected to, with ``from None``
+    suppressing the real cause. A reply the importer cannot use (raised here
+    as ValueError from the read) must say that the jobs could not be read.
     """
     import z4j_scheduler.importers.rq as importer
 
-    class FakeScheduler:
-        def __init__(self, connection=None, **_kw) -> None: ...
-
-        def get_jobs(self, *, with_times=False):
-            assert with_times is True
-            message = "'canceled' is not a valid JobStatus"
+    class FakeConnection:
+        def zrange(self, *_a, **_kw):
+            message = "unexpected reply for the scheduled-jobs set"
             raise ValueError(message)
-            yield  # pragma: no cover - generator shape only
 
     def fake_from_url(_url):
-        return object()
+        return FakeConnection()
 
     from inspect import getattr_static
 
-    import rq_scheduler
     from redis import Redis
 
     # MonkeyPatch records the raw class dictionary entry, so teardown restores
@@ -101,18 +96,42 @@ def test_a_job_decoding_failure_is_not_reported_as_a_connection_failure(
     original_from_url = getattr_static(Redis, "from_url")
     with monkeypatch.context() as patcher:
         patcher.setattr(Redis, "from_url", staticmethod(fake_from_url))
-        patcher.setattr(rq_scheduler, "Scheduler", FakeScheduler)
         with pytest.raises(RuntimeError) as caught:
             importer.read_rq_scheduler(redis_url=URL, project_slug="p")
     assert getattr_static(Redis, "from_url") is original_from_url
 
     message = str(caught.value)
     assert "could not connect" not in message, (
-        "a decoding failure is being reported as a connection failure"
+        "a read failure is being reported as a connection failure"
     )
-    assert "could not read the rq-scheduler jobs" in message
+    assert "could not read the rq-scheduler jobs: ValueError" in message
     assert PASSWORD not in message
-    # The cause is kept for this class, unlike the connection case where the
-    # driver's message embeds the URL and is deliberately chopped.
-    assert isinstance(caught.value.__cause__, ValueError)
-    assert "JobStatus" in str(caught.value.__cause__)
+    # The type is named, but the original text is not chained: a reply's
+    # text can quote the URL as well as a driver's can.
+    assert caught.value.__cause__ is None
+    assert caught.value.__suppress_context__
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        f"redis://127.0.0.1:6399/0?password={PASSWORD}",
+        f"redis://127.0.0.1:6399/0?socket_timeout=1&password={PASSWORD}",
+        f"redis://user:{PASSWORD}@127.0.0.1:6399/0",
+    ],
+)
+def test_no_form_of_redis_password_reaches_the_error(url: str) -> None:
+    """A password in the query string is as secret as one in the userinfo."""
+    from z4j_scheduler.importers.rq import read_rq_scheduler
+
+    with pytest.raises(RuntimeError) as caught:
+        read_rq_scheduler(redis_url=url, project_slug="p")
+
+    current: BaseException | None = caught.value
+    seen = 0
+    while current is not None and seen <= 10:
+        assert PASSWORD not in str(current), f"password leaked at depth {seen}"
+        assert "6399" not in str(caught.value), "the URL is repeated in the error"
+        current = current.__cause__ or current.__context__
+        seen += 1
+    assert "could not connect to Redis" in str(caught.value)

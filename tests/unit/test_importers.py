@@ -494,36 +494,33 @@ class TestRqJobMapper:
                 default_timezone="America/New_York",
             )
 
-    def test_reader_requests_sorted_set_times(self, monkeypatch) -> None:
+    def test_reader_uses_sorted_set_times(self, monkeypatch) -> None:
+        import zlib
+
         import redis
-        import rq_scheduler
         from z4j_scheduler.importers.rq import read_rq_scheduler
 
-        requested: list[bool] = []
-        job = SimpleNamespace(
-            id="job-score",
-            func_name="myapp.tasks.bg",
-            args=(),
-            kwargs={},
-            origin=None,
-            meta={},
-        )
+        requested: list[tuple[str, bool]] = []
+        call = json.dumps(["myapp.tasks.bg", None, [], {}]).encode()
 
-        class Scheduler:
-            def __init__(self, *, connection):
-                self.connection = connection
+        class Connection:
+            def zrange(self, name, start, end, withscores=False):
+                requested.append((name, withscores))
+                return [(b"job-score", datetime(2026, 4, 26, 15, 0, tzinfo=UTC).timestamp())]
 
-            def get_jobs(self, *, with_times=False):
-                requested.append(with_times)
-                yield job, datetime(2026, 4, 26, 15, 0)
+            def hstrlen(self, name, key):
+                return 0
 
-        monkeypatch.setattr(redis.Redis, "from_url", lambda _url: object())
-        monkeypatch.setattr(rq_scheduler, "Scheduler", Scheduler)
+            def hmget(self, name, keys):
+                assert name == b"rq:job:job-score"
+                return [zlib.compress(call), b"{}", None]
+
+        monkeypatch.setattr(redis.Redis, "from_url", lambda _url: Connection())
         rows = read_rq_scheduler(
             redis_url="redis://localhost/0",
             project_slug="p",
         )
-        assert requested == [True]
+        assert requested == [("rq:scheduler:scheduled_jobs", True)]
         assert rows[0].expression == "2026-04-26T15:00:00+00:00"
 
     def test_cli_forwards_timezone_to_rq_importer(self, monkeypatch) -> None:
@@ -966,9 +963,11 @@ class TestApsCronTrigger3x:
         finally:
             stopped_jobstore.shutdown()
 
+        # The store is this test's own, so reading the pickled jobs is opted in.
         imported = read_apscheduler(
             jobstore_url=jobstore_url,
             project_slug="p",
+            trust_pickled_jobstore=True,
         )
 
         assert [schedule.name for schedule in imported] == ["persisted-job"]

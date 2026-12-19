@@ -1,6 +1,6 @@
 [project]
 name = "z4j-scheduler"
-version = "1.13.2"
+version = "1.13.3"
 description = "Engine-agnostic dynamic scheduler for the z4j stack (Apache 2.0)"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -140,8 +140,8 @@ z4j-scheduler = "z4j_scheduler.cli:main"
 
 [project.urls]
 Changelog = "https://github.com/z4jdev/z4j-scheduler/blob/main/CHANGELOG.md"
-Documentation = "https://docs.z4j.com/schedulers/z4j-scheduler/"
-Homepage = "https://z4j.com"
+Documentation = "https://z4j.dev/docs/schedulers/z4j-scheduler/"
+Homepage = "https://z4j.dev"
 Issues = "https://github.com/z4jdev/z4j-scheduler/issues"
 Source = "https://github.com/z4jdev/z4j-scheduler"
 

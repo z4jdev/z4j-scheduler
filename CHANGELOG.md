@@ -1,5 +1,52 @@
 # Changelog
 
+## 1.13.3 (2026-12-18)
+
+- Security: `import --from rq`, including `--dry-run` and `--verify`, reads
+  only jobs that rq-scheduler stored with RQ's JSON serializer, field by field.
+  Every other job is refused by id, with a count, and never decoded; the
+  command still handles the readable jobs, then exits 1. rq-scheduler writes
+  RQ's default serializer unless its job class sets another, so expect most
+  jobs to be refused: recreate them with `z4j-scheduler schedules add`, or
+  declare them in code. Reading no
+  longer changes anything in Redis: rq-scheduler's own loader removed the ids
+  of jobs that had expired. `--verify` lists a refused job's existing
+  schedule as kept, not deleted, and a Redis error names its type without
+  repeating the URL. A job whose stored fields are oversized or of the wrong
+  type, whose id is not UTF-8 text, or whose row the brain would refuse (an
+  argument list over 64 KiB, say), is refused the same way, so one such job
+  no longer fails the whole upload; a registry of more than 100,000 jobs is
+  refused whole.
+- `import --verify` reads every page of the brain's schedule list; it used to
+  expect a bare list and failed against a brain that pages it.
+- Security: `import --from apscheduler` is refused by default, dry runs
+  included. APScheduler's SQLAlchemy job store keeps each job pickled, so
+  reading it runs code stored in that table. Recreate the schedules with
+  `z4j-scheduler schedules add`, or, for a table that only you can write, pass
+  `--trust-pickled-jobstore`, which reads it as before and prints a warning
+  each time. `read_apscheduler()` takes `trust_pickled_jobstore=True` for the
+  same. A job store that cannot be opened or read is reported by error type,
+  without its URL.
+- Security: secrets no longer need the command line. Each secret option has an
+  environment variable and a file option, and the file option wins:
+  - `--api-token` (the `schedules` commands, `import`, `export`):
+    `Z4J_SCHEDULER_BRAIN_API_TOKEN` or `--api-token-file`.
+  - `info --token`: `Z4J_SCHEDULER_METRICS_AUTH_TOKEN` or `--token-file`.
+  - `doctor --leader-pg-dsn`: `Z4J_SCHEDULER_LEADER_PG_DSN` or
+    `--leader-pg-dsn-file`.
+  - `import --redis-url`: `Z4J_SCHEDULER_IMPORT_REDIS_URL` or
+    `--redis-url-file`; `import --jobstore-url`:
+    `Z4J_SCHEDULER_IMPORT_JOBSTORE_URL` or `--jobstore-url-file`.
+
+  A secret typed on the command line still works and prints a one-line warning
+  to stderr; a URL or DSN warns only when it holds a password (TLS key
+  passwords included). A token that an HTTP header cannot carry (a line
+  break or other control character, a character outside ASCII, a space at
+  either end), from any source, is refused with a message that does not
+  quote it. `doctor` and `info` report a failed connection by error
+  type or HTTP status rather than the driver's text, which could quote the
+  DSN.
+
 ## 1.13.2 (2026-10-29)
 
 - The cadence closure moves to `python-dateutil==3.0.0` and `tzdata==2026.6`

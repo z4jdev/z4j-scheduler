@@ -4,7 +4,7 @@
 [![Python](https://img.shields.io/pypi/pyversions/z4j-scheduler.svg)](https://pypi.org/project/z4j-scheduler/)
 [![License](https://img.shields.io/pypi/l/z4j-scheduler.svg)](https://github.com/z4jdev/z4j-scheduler/blob/main/LICENSE)
 
-The engine-agnostic dynamic scheduler for [z4j](https://z4j.com).
+The engine-agnostic dynamic scheduler for [z4j](https://z4j.dev).
 
 One service drives Celery, RQ, Dramatiq, Huey, arq, and TaskIQ from
 a single dashboard. Schedules live in z4j's database, you edit
@@ -22,7 +22,7 @@ to the brain, which routes it to a connected Celery, RQ, Dramatiq, Huey,
 arq, or TaskIQ agent; engine packages do not need to be installed beside the
 scheduler service.
 
-Full per-adapter matrix at <https://docs.z4j.com/reference/compatibility/>.
+Full per-adapter matrix at <https://z4j.dev/docs/reference/compatibility/>.
 
 ## What makes z4j-scheduler different
 
@@ -119,9 +119,20 @@ z4j-scheduler import \
   --from celery \
   --celery-app myapp.celery:app \
   --project myproject \
-  --brain-url https://brain.example.com \
-  --api-token "$Z4J_SCHEDULER_BRAIN_API_TOKEN"
+  --brain-url https://brain.example.com
 ```
+
+The brain token comes from `Z4J_SCHEDULER_BRAIN_API_TOKEN` (or
+`--api-token-file`). Secrets passed as `--api-token`, `info --token`, or a
+password inside `--redis-url`, `--jobstore-url` or `--leader-pg-dsn` still
+work but print a warning, since other local users can read a command line;
+each has an environment variable and a `--...-file` option instead.
+`--from rq` reads only jobs stored with RQ's JSON serializer and refuses every
+other job by id, with a count. rq-scheduler writes RQ's default serializer
+unless its job class sets another, so expect to recreate most rq-scheduler
+jobs with `schedules add`. `--from apscheduler` reads a job store that keeps
+each job pickled, so it is refused unless you pass `--trust-pickled-jobstore`
+for a table that only you can write; it prints a warning each time.
 
 The other importer subcommands follow the same shape (`--from rq`,
 `--from apscheduler`, `--from django-celery-beat`, `--from huey --huey-app
@@ -160,8 +171,8 @@ You probably don't need it if:
 
 ## Documentation
 
-Full docs at [docs.z4j.com/schedulers/z4j-scheduler/](https://docs.z4j.com/schedulers/z4j-scheduler/).
-Its [Replacing celery-beat](https://docs.z4j.com/schedulers/z4j-scheduler/#replacing-celery-beat---concrete-steps)
+Full docs at [z4j.dev/docs/schedulers/z4j-scheduler/](https://z4j.dev/docs/schedulers/z4j-scheduler/).
+Its [Replacing celery-beat](https://z4j.dev/docs/schedulers/z4j-scheduler/#replacing-celery-beat---concrete-steps)
 section walks the importer + dashboard verification path step by step.
 
 ## License
@@ -174,8 +185,8 @@ compatibility field; setting it enables no feature.
 
 ## Links
 
-- Homepage: https://z4j.com
-- Documentation: https://docs.z4j.com
+- Homepage: https://z4j.dev
+- Documentation: https://z4j.dev/docs/
 - PyPI: https://pypi.org/project/z4j-scheduler/
 - Issues: https://github.com/z4jdev/z4j-scheduler/issues
 - Changelog: [CHANGELOG.md](https://github.com/z4jdev/z4j-scheduler/blob/main/CHANGELOG.md)
